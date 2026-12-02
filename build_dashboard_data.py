@@ -75,28 +75,24 @@ sample_df = run("""
     ORDER BY session_date
 """)
 
-raw_ab = run("SELECT variant, COUNT(*) AS n FROM read_csv_auto('data/ab_experiment.csv') GROUP BY variant")
-n_total = int(raw_ab["n"].sum())
-n_ctrl  = int(raw_ab.loc[raw_ab.variant == "Control",   "n"].values[0])
-n_trt   = int(raw_ab.loc[raw_ab.variant == "Treatment", "n"].values[0])
+# SRM & Standard Z-Test
+ab_raw = pd.read_csv("data/ab_experiment.csv")
+n_total = len(ab_raw)
+ctrl = ab_raw[ab_raw.variant == "Control"]
+trt  = ab_raw[ab_raw.variant == "Treatment"]
+n1, n2 = len(ctrl), len(trt)
 expected = n_total / 2.0
-chi2_srm = ((n_ctrl - expected)**2 / expected) + ((n_trt - expected)**2 / expected)
-p_srm    = _chi2_p_value_1dof(chi2_srm)
-srm_pass = p_srm > 0.05
+chi2_srm = ((n1 - expected)**2 / expected) + ((n2 - expected)**2 / expected)
+p_srm = _chi2_p_value_1dof(chi2_srm)
 
 srm_result = {
-    "n_control": n_ctrl, "n_treatment": n_trt, "n_total": n_total,
+    "n_control": n1, "n_treatment": n2, "n_total": n_total,
     "expected_each": round(expected, 1), "chi2_statistic": round(chi2_srm, 6),
-    "p_value": round(p_srm, 6), "verdict": "PASS" if srm_pass else "FAIL", "srm_pass": srm_pass,
+    "p_value": round(p_srm, 6), "verdict": "PASS" if p_srm > 0.05 else "FAIL", "srm_pass": p_srm > 0.05,
 }
 
-raw_conv = run("SELECT variant, SUM(converted) AS conversions, COUNT(*) AS n FROM read_csv_auto('data/ab_experiment.csv') GROUP BY variant")
-ctrl_row = raw_conv.loc[raw_conv.variant == "Control"].iloc[0]
-trt_row  = raw_conv.loc[raw_conv.variant == "Treatment"].iloc[0]
-x1, n1 = int(ctrl_row.conversions), int(ctrl_row.n)
-x2, n2 = int(trt_row.conversions),  int(trt_row.n)
-p1, p2 = x1 / n1, x2 / n2
-p_pool = (x1 + x2) / (n1 + n2)
+p1, p2 = ctrl["converted"].mean(), trt["converted"].mean()
+p_pool = ab_raw["converted"].mean()
 se_pool = math.sqrt(p_pool * (1 - p_pool) * (1/n1 + 1/n2))
 se_unpooled = math.sqrt(p1*(1-p1)/n1 + p2*(1-p2)/n2)
 z_score = (p2 - p1) / se_pool
@@ -112,6 +108,60 @@ ztest_result = {
     "z_score": round(z_score, 4), "p_value": round(p_ztest, 8),
     "significant": p_ztest < 0.05, "verdict": "SIGNIFICANT" if p_ztest < 0.05 else "NOT SIGNIFICANT",
 }
+
+# UPGRADE 1: CUPED VARIANCE REDUCTION (Conversion & GMV)
+y_conv = ab_raw["converted"].values
+x_conv = ab_raw["pre_exp_conv_rate"].values
+theta_conv = np.cov(y_conv, x_conv)[0, 1] / np.var(x_conv, ddof=1)
+y_cuped_conv = y_conv - theta_conv * (x_conv - x_conv.mean())
+ab_raw["cuped_conv"] = y_cuped_conv
+
+c_cuped = ab_raw[ab_raw.variant == "Control"]["cuped_conv"]
+t_cuped = ab_raw[ab_raw.variant == "Treatment"]["cuped_conv"]
+cuped_lift = t_cuped.mean() - c_cuped.mean()
+se_cuped = math.sqrt(c_cuped.var(ddof=1)/n1 + t_cuped.var(ddof=1)/n2)
+z_cuped = cuped_lift / se_cuped
+var_reduction_pct = (1.0 - (se_cuped**2 / se_unpooled**2)) * 100.0
+
+cuped_result = {
+    "theta": round(float(theta_conv), 4),
+    "raw_ci_width_pp": round((ci_upper - ci_lower) * 100, 4),
+    "cuped_ci_width_pp": round((2 * 1.959964 * se_cuped) * 100, 4),
+    "cuped_lift_pp": round(float(cuped_lift) * 100, 4),
+    "cuped_ci_lower_pp": round((float(cuped_lift) - 1.959964 * se_cuped) * 100, 4),
+    "cuped_ci_upper_pp": round((float(cuped_lift) + 1.959964 * se_cuped) * 100, 4),
+    "cuped_z_score": round(float(z_cuped), 4),
+    "variance_reduction_pct": round(float(var_reduction_pct), 2),
+    "sample_savings_pct": round(float(var_reduction_pct), 1),
+}
+
+# UPGRADE 2: O'BRIEN-FLEMING SEQUENTIAL TESTING & DAILY NOVELTY DECAY (Days 1..14)
+sequential_days = []
+z_alpha_final = 1.959964
+for d in range(1, 15):
+    sub = ab_raw[ab_raw.experiment_day <= d]
+    day_only = ab_raw[ab_raw.experiment_day == d]
+    c_sub = sub[sub.variant == "Control"]["converted"]
+    t_sub = sub[sub.variant == "Treatment"]["converted"]
+    p1_d, p2_d = c_sub.mean(), t_sub.mean()
+    pp_d = sub["converted"].mean()
+    se_d = math.sqrt(pp_d * (1 - pp_d) * (1/len(c_sub) + 1/len(t_sub)))
+    z_cum = (p2_d - p1_d) / se_d
+    info_frac = d / 14.0
+    obf_boundary = round(z_alpha_final / math.sqrt(info_frac), 3)
+
+    c_day = day_only[day_only.variant == "Control"]["converted"].mean()
+    t_day = day_only[day_only.variant == "Treatment"]["converted"].mean()
+    sequential_days.append({
+        "day": f"Day {d}",
+        "day_num": d,
+        "cum_users": int(len(sub)),
+        "cum_z_score": round(float(z_cum), 3),
+        "obf_boundary": obf_boundary,
+        "crossed_boundary": bool(z_cum >= obf_boundary),
+        "daily_lift_pp": round(float((t_day - c_day) * 100), 3),
+        "cum_lift_pp": round(float((p2_d - p1_d) * 100), 3),
+    })
 
 kita_total = kita_df[kita_df.platform == "TOTAL"].iloc[0]
 rate_effect_pp = float(kita_total["rate_effect_pp"])
@@ -140,7 +190,6 @@ guardrail_rows = run("""
 """)
 g_ctrl = guardrail_rows.loc[guardrail_rows.variant == "Control"].iloc[0]
 g_trt  = guardrail_rows.loc[guardrail_rows.variant == "Treatment"].iloc[0]
-
 def g_verdict(c, t):
     return "PASS" if ((t - c) / (c + 1e-9) * 100) < 20 else "FAIL"
 
@@ -184,6 +233,8 @@ payload = {
     "pareto": df_to_records(pareto_df),
     "srm": srm_result,
     "ztest": ztest_result,
+    "cuped": cuped_result,
+    "sequential": sequential_days,
     "guardrails": guardrails,
     "latency_proof": df_to_records(latency_proof),
     "sampled_sessions": df_to_records(sample_df),
@@ -200,10 +251,13 @@ payload = {
 }
 
 out_path = os.path.join("web_dashboard", "src", "data", "experimentData.json")
-os.makedirs(os.path.dirname(out_path), exist_ok=True)
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(payload, f, default=safe_json, indent=2, ensure_ascii=False)
 
-print(f"SUCCESS: experimentData.json written ({os.path.getsize(out_path)/1024:.1f} KB)")
-print(f"SRM: {srm_result['verdict']} (p={srm_result['p_value']}) | Z-test Lift: +{ztest_result['absolute_lift_pp']} pp (p={ztest_result['p_value']})")
-print(f"Kitagawa Rate Effect Share: {kita_summary['rate_effect_share_pct']}%")
+# Strip UTF-8 BOM from experimentData.json
+utf8_no_bom = open(out_path, "r", encoding="utf-8-sig").read()
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write(utf8_no_bom)
+
+print(f"CUPED Variance Reduction: {cuped_result['variance_reduction_pct']}% | CI Width: {cuped_result['raw_ci_width_pp']} pp -> {cuped_result['cuped_ci_width_pp']} pp")
+print(f"Sequential Early-Stop Crossed: {[d['day'] for d in sequential_days if d['crossed_boundary']][0]}")

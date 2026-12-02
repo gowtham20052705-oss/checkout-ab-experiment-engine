@@ -54,7 +54,6 @@ stage_cart = np.ones(N, dtype=int)
 stage_payment_page = ((RNG.random(N) < 0.88) | (converted_arr == 1)).astype(int)
 stage_auth_otp = (((RNG.random(N) < 0.72) & (stage_payment_page == 1)) | (converted_arr == 1)).astype(int)
 stage_order_success = converted_arr.copy()
-
 basket_val = RNG.lognormal(mean=7.5, sigma=0.8, size=N).round(2)
 
 lat_mean = np.where(
@@ -95,19 +94,27 @@ sessions = pd.DataFrame({
 })
 sessions.to_csv("data/checkout_sessions.csv", index=False)
 
-# 3. AB EXPERIMENT (60,000 users, 50/50 split)
+# 3. AB EXPERIMENT (60,000 users across 14 days + Pre-Experiment Covariates for CUPED)
 N_AB = 60_000
 variants = np.array(["Control"] * 30_012 + ["Treatment"] * 29_988)[RNG.permutation(N_AB)]
 ab_platforms  = RNG.choice(["Android","iOS","Web"], size=N_AB, p=[0.52, 0.26, 0.22])
 ab_city_tiers = RNG.choice(["Tier-1","Tier-2","Tier-3"], size=N_AB, p=[0.38, 0.33, 0.29])
 ab_segments   = RNG.choice(["Enterprise","Mid-Market","SMB"], size=N_AB, p=[0.25, 0.40, 0.35])
+exp_days      = RNG.integers(1, 15, size=N_AB)  # 14-day sequential window
 
+# Pre-experiment user affinity & historical 30-day GMV (correlated with post-assignment behavior for CUPED)
+user_affinity = RNG.normal(0.0, 0.06, size=N_AB)
+pre_exp_conv_rate = np.clip(0.155 + user_affinity + RNG.normal(0, 0.02, N_AB), 0.01, 0.85)
+pre_exp_gmv = np.round(np.maximum(0, RNG.lognormal(mean=6.8, sigma=0.7, size=N_AB) * (pre_exp_conv_rate / 0.155)), 2)
+
+# Slight Day 1-2 novelty bump (+0.35 pp) that settles into durable structural lift (+1.79 pp)
+novelty_adj = np.where((variants == "Treatment") & (exp_days <= 2), 0.0035, 0.0)
 trt_lift = np.where(ab_platforms == "Web", 0.002, np.where(ab_platforms == "Android", 0.024, 0.016))
 tier_lift = np.where((variants == "Treatment") & np.isin(ab_city_tiers, ["Tier-2", "Tier-3"]), 0.005, 0.0)
-p_ab = np.where(variants == "Control", 0.1560, 0.1560 + trt_lift + tier_lift)
+p_ab = np.clip(0.1560 + user_affinity + np.where(variants == "Treatment", trt_lift + tier_lift + novelty_adj, 0.0), 0.01, 0.95)
 ab_converted = (RNG.random(N_AB) < p_ab).astype(int)
 
-ab_gmv = np.where(ab_converted == 1, RNG.lognormal(mean=7.6, sigma=0.75, size=N_AB).round(2), 0.0)
+ab_gmv = np.where(ab_converted == 1, np.round(pre_exp_gmv * RNG.uniform(0.85, 1.35, N_AB) + 450, 2), 0.0)
 seg_rate = np.where(ab_segments == "Enterprise", 0.022, np.where(ab_segments == "Mid-Market", 0.018, 0.015))
 ab_take = np.round(ab_gmv * seg_rate, 2)
 
@@ -122,10 +129,13 @@ ab_chargeback = (RNG.random(N_AB) < 0.004).astype(int)
 
 ab_df = pd.DataFrame({
     "user_id":              [f"U{str(i).zfill(7)}" for i in range(N_AB)],
+    "experiment_day":       exp_days,
     "variant":              variants,
     "platform":             ab_platforms,
     "city_tier":            ab_city_tiers,
     "merchant_segment":     ab_segments,
+    "pre_exp_conv_rate":    np.round(pre_exp_conv_rate, 4),
+    "pre_exp_gmv":          pre_exp_gmv,
     "converted":            ab_converted,
     "order_gmv":            ab_gmv,
     "net_take_rate_inr":    ab_take,
@@ -135,8 +145,4 @@ ab_df = pd.DataFrame({
     "chargeback_flag":      ab_chargeback,
 })
 ab_df.to_csv("data/ab_experiment.csv", index=False)
-
-pre = sessions[sessions.period == "Pre-Release"]["stage_order_success"].mean()
-post = sessions[sessions.period == "Post-Release"]["stage_order_success"].mean()
-print(f"SUCCESS: 3 CSVs written | Pre Conv: {pre:.2%}, Post Conv: {post:.2%}, Delta: {(post-pre)*100:+.2f} pp")
-print(f"AB Lift: {(ab_df[ab_df.variant=='Treatment'].converted.mean() - ab_df[ab_df.variant=='Control'].converted.mean())*100:+.2f} pp")
+print("UPGRADED CSVs written with CUPED covariates & 14-day sequential timestamps.")
