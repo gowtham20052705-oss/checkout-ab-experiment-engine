@@ -1,0 +1,9 @@
+merchant_id,merchant_name,segment,mdr_rate_pct,gateway_cost_pct,monthly_platform_fee
+M001,FlipMart,Enterprise,2.2,1.1,150000
+M002,QuickKart,Enterprise,2.1,1.05,120000
+M003,BazaarX,Mid-Market,1.9,0.95,60000
+M004,ZoomPay,Mid-Market,1.8,0.9,55000
+M005,UrbanBuy,SMB,1.6,0.75,15000
+M006,DealZone,SMB,1.5,0.7,12000
+M007,ShopRocket,SMB,1.4,0.6,10000
+M008,PayEasy,Mid-Market,1.75,0.85,48000
