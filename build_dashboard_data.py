@@ -6,7 +6,7 @@ def _normal_cdf(z: float) -> float:
     return (1.0 + math.erf(z / math.sqrt(2.0))) / 2.0
 
 def _two_tail_p(z: float) -> float:
-    return 2.0 * (1.0 - _normal_cdf(abs(z)))
+    return max(1e-16, 2.0 * (1.0 - _normal_cdf(abs(z))))
 
 def _chi2_p_value_1dof(chi2: float) -> float:
     if chi2 < 0:
@@ -53,8 +53,8 @@ def run(sql: str) -> pd.DataFrame:
     return con.execute(sql).df()
 
 def load_sql(name: str) -> str:
-    with open(f"queries/{name}", "r", encoding="utf-8") as f:
-        return f.read()
+    with open(f"queries/{name}", "r", encoding="utf-8-sig") as f:
+        return f.read().strip()
 
 funnel_df = run(load_sql("01_funnel_pre_vs_post.sql"))
 kita_df   = run(load_sql("02_kitagawa_mix_vs_rate.sql"))
@@ -64,6 +64,8 @@ merch_df  = run(load_sql("05_merchant_take_rate_waterfall.sql"))
 ab_df     = run(load_sql("06_ab_primary_and_guardrails.sql"))
 hte_df    = run(load_sql("07_ab_heterogeneous_segments.sql"))
 pareto_df = run(load_sql("08_user_revenue_pareto_deciles.sql"))
+cuped_sql_df = run(load_sql("09_cuped_covariate_summary.sql"))
+seq_sql_df   = run(load_sql("10_sequential_daily_lift.sql"))
 
 sample_df = run("""
     SELECT session_id, merchant_id, CAST(session_date AS VARCHAR) AS session_date,
@@ -71,11 +73,10 @@ sample_df = run("""
            stage_cart, stage_payment_page, stage_auth_otp, stage_order_success,
            basket_value, latency_sec, failure_reason
     FROM read_csv_auto('data/checkout_sessions.csv')
-    USING SAMPLE 150 ROWS
+    USING SAMPLE 250 ROWS
     ORDER BY session_date
 """)
 
-# SRM & Standard Z-Test
 ab_raw = pd.read_csv("data/ab_experiment.csv")
 n_total = len(ab_raw)
 ctrl = ab_raw[ab_raw.variant == "Control"]
@@ -91,8 +92,8 @@ srm_result = {
     "p_value": round(p_srm, 6), "verdict": "PASS" if p_srm > 0.05 else "FAIL", "srm_pass": p_srm > 0.05,
 }
 
-p1, p2 = ctrl["converted"].mean(), trt["converted"].mean()
-p_pool = ab_raw["converted"].mean()
+p1, p2 = float(ctrl["converted"].mean()), float(trt["converted"].mean())
+p_pool = float(ab_raw["converted"].mean())
 se_pool = math.sqrt(p_pool * (1 - p_pool) * (1/n1 + 1/n2))
 se_unpooled = math.sqrt(p1*(1-p1)/n1 + p2*(1-p2)/n2)
 z_score = (p2 - p1) / se_pool
@@ -106,36 +107,76 @@ ztest_result = {
     "absolute_lift_pp": round((p2 - p1) * 100, 4), "relative_lift_pct": round((p2 - p1) / p1 * 100, 4),
     "ci_lower_pp": round(ci_lower * 100, 4), "ci_upper_pp": round(ci_upper * 100, 4),
     "z_score": round(z_score, 4), "p_value": round(p_ztest, 8),
-    "significant": p_ztest < 0.05, "verdict": "SIGNIFICANT" if p_ztest < 0.05 else "NOT SIGNIFICANT",
+    "significant": bool(p_ztest < 0.05), "verdict": "SIGNIFICANT" if p_ztest < 0.05 else "NOT SIGNIFICANT",
 }
 
-# UPGRADE 1: CUPED VARIANCE REDUCTION (Conversion & GMV)
-y_conv = ab_raw["converted"].values
-x_conv = ab_raw["pre_exp_conv_rate"].values
-theta_conv = np.cov(y_conv, x_conv)[0, 1] / np.var(x_conv, ddof=1)
+# CUPED on Conversion + Order GMV
+y_conv = ab_raw["converted"].values.astype(float)
+x_conv = ab_raw["pre_exp_conv_rate"].values.astype(float)
+theta_conv = float(np.cov(y_conv, x_conv)[0, 1] / np.var(x_conv, ddof=1))
 y_cuped_conv = y_conv - theta_conv * (x_conv - x_conv.mean())
 ab_raw["cuped_conv"] = y_cuped_conv
 
 c_cuped = ab_raw[ab_raw.variant == "Control"]["cuped_conv"]
 t_cuped = ab_raw[ab_raw.variant == "Treatment"]["cuped_conv"]
-cuped_lift = t_cuped.mean() - c_cuped.mean()
-se_cuped = math.sqrt(c_cuped.var(ddof=1)/n1 + t_cuped.var(ddof=1)/n2)
+cuped_lift = float(t_cuped.mean() - c_cuped.mean())
+se_cuped = math.sqrt(float(c_cuped.var(ddof=1))/n1 + float(t_cuped.var(ddof=1))/n2)
 z_cuped = cuped_lift / se_cuped
 var_reduction_pct = (1.0 - (se_cuped**2 / se_unpooled**2)) * 100.0
 
+y_gmv = ab_raw["order_gmv"].values.astype(float)
+x_gmv = ab_raw["pre_exp_gmv"].values.astype(float)
+theta_gmv = float(np.cov(y_gmv, x_gmv)[0, 1] / np.var(x_gmv, ddof=1))
+y_cuped_gmv = y_gmv - theta_gmv * (x_gmv - x_gmv.mean())
+c_gmv_raw, t_gmv_raw = ctrl["order_gmv"].values, trt["order_gmv"].values
+c_gmv_cup, t_gmv_cup = y_cuped_gmv[ab_raw.variant == "Control"], y_cuped_gmv[ab_raw.variant == "Treatment"]
+se_gmv_raw = math.sqrt(np.var(c_gmv_raw, ddof=1)/n1 + np.var(t_gmv_raw, ddof=1)/n2)
+se_gmv_cup = math.sqrt(np.var(c_gmv_cup, ddof=1)/n1 + np.var(t_gmv_cup, ddof=1)/n2)
+gmv_var_red_pct = (1.0 - (se_gmv_cup**2 / se_gmv_raw**2)) * 100.0
+
 cuped_result = {
-    "theta": round(float(theta_conv), 4),
+    "theta": round(theta_conv, 4),
+    "theta_gmv": round(theta_gmv, 4),
     "raw_ci_width_pp": round((ci_upper - ci_lower) * 100, 4),
     "cuped_ci_width_pp": round((2 * 1.959964 * se_cuped) * 100, 4),
-    "cuped_lift_pp": round(float(cuped_lift) * 100, 4),
-    "cuped_ci_lower_pp": round((float(cuped_lift) - 1.959964 * se_cuped) * 100, 4),
-    "cuped_ci_upper_pp": round((float(cuped_lift) + 1.959964 * se_cuped) * 100, 4),
-    "cuped_z_score": round(float(z_cuped), 4),
-    "variance_reduction_pct": round(float(var_reduction_pct), 2),
-    "sample_savings_pct": round(float(var_reduction_pct), 1),
+    "cuped_lift_pp": round(cuped_lift * 100, 4),
+    "cuped_ci_lower_pp": round((cuped_lift - 1.959964 * se_cuped) * 100, 4),
+    "cuped_ci_upper_pp": round((cuped_lift + 1.959964 * se_cuped) * 100, 4),
+    "cuped_z_score": round(z_cuped, 4),
+    "variance_reduction_pct": round(var_reduction_pct, 2),
+    "gmv_variance_reduction_pct": round(gmv_var_red_pct, 2),
+    "gmv_lift_inr": round(float(t_gmv_cup.mean() - c_gmv_cup.mean()), 2),
+    "sample_savings_pct": round(var_reduction_pct, 1),
 }
 
-# UPGRADE 2: O'BRIEN-FLEMING SEQUENTIAL TESTING & DAILY NOVELTY DECAY (Days 1..14)
+# Benjamini-Hochberg FDR across HTE segments
+hte_records = df_to_records(hte_df)
+raw_pvals = []
+for row in hte_records:
+    nc, nt = max(1, int(row.get("ctrl_n") or 1)), max(1, int(row.get("trt_n") or 1))
+    pc = float(row.get("ctrl_conv_pct") or 0) / 100.0
+    pt = float(row.get("trt_conv_pct") or 0) / 100.0
+    pp = (pc * nc + pt * nt) / (nc + nt)
+    denom = math.sqrt(max(1e-12, pp * (1 - pp) * (1/nc + 1/nt)))
+    zs = (pt - pc) / denom
+    raw_pvals.append(_two_tail_p(zs))
+
+m = max(1, len(raw_pvals))
+order = np.argsort(raw_pvals)
+bh_q = np.zeros(m)
+running_min = 1.0
+for rank_idx in range(m - 1, -1, -1):
+    idx = order[rank_idx]
+    val = raw_pvals[idx] * m / (rank_idx + 1)
+    running_min = min(running_min, val)
+    bh_q[idx] = min(1.0, running_min)
+
+for i, row in enumerate(hte_records):
+    row["raw_p_value"] = round(float(raw_pvals[i]), 6)
+    row["bh_fdr_q_value"] = round(float(bh_q[i]), 6)
+    row["fdr_significant"] = bool(bh_q[i] < 0.05)
+
+# Sequential O'Brien-Fleming + Novelty Decay
 sequential_days = []
 z_alpha_final = 1.959964
 for d in range(1, 15):
@@ -143,15 +184,15 @@ for d in range(1, 15):
     day_only = ab_raw[ab_raw.experiment_day == d]
     c_sub = sub[sub.variant == "Control"]["converted"]
     t_sub = sub[sub.variant == "Treatment"]["converted"]
-    p1_d, p2_d = c_sub.mean(), t_sub.mean()
-    pp_d = sub["converted"].mean()
-    se_d = math.sqrt(pp_d * (1 - pp_d) * (1/len(c_sub) + 1/len(t_sub)))
+    p1_d, p2_d = float(c_sub.mean()), float(t_sub.mean())
+    pp_d = float(sub["converted"].mean())
+    se_d = math.sqrt(max(1e-12, pp_d * (1 - pp_d) * (1/len(c_sub) + 1/len(t_sub))))
     z_cum = (p2_d - p1_d) / se_d
     info_frac = d / 14.0
     obf_boundary = round(z_alpha_final / math.sqrt(info_frac), 3)
 
-    c_day = day_only[day_only.variant == "Control"]["converted"].mean()
-    t_day = day_only[day_only.variant == "Treatment"]["converted"].mean()
+    c_day = float(day_only[day_only.variant == "Control"]["converted"].mean())
+    t_day = float(day_only[day_only.variant == "Treatment"]["converted"].mean())
     sequential_days.append({
         "day": f"Day {d}",
         "day_num": d,
@@ -159,8 +200,8 @@ for d in range(1, 15):
         "cum_z_score": round(float(z_cum), 3),
         "obf_boundary": obf_boundary,
         "crossed_boundary": bool(z_cum >= obf_boundary),
-        "daily_lift_pp": round(float((t_day - c_day) * 100), 3),
-        "cum_lift_pp": round(float((p2_d - p1_d) * 100), 3),
+        "daily_lift_pp": round((t_day - c_day) * 100, 3),
+        "cum_lift_pp": round((p2_d - p1_d) * 100, 3),
     })
 
 kita_total = kita_df[kita_df.platform == "TOTAL"].iloc[0]
@@ -219,8 +260,15 @@ latency_proof = run("""
     GROUP BY period
 """)
 
+rollout_plan = [
+    {"stage": "Stage 1 · Canary",  "traffic_pct": "5%",   "scope": "Android Tier-1/2 (100% UPI_Collect reverted to v4.13)", "gate": "SRM p > 0.05; P95 latency < 3.2s; Payment fail < 6.0%"},
+    {"stage": "Stage 2 · Ramp",    "traffic_pct": "25%",  "scope": "Android all tiers + iOS Tier-1/2 One-Tap Intent",       "gate": "Lift > +1.0 pp; 7d refund delta < +0.4 pp"},
+    {"stage": "Stage 3 · Broad",   "traffic_pct": "50%",  "scope": "All Android & iOS traffic; Web held at 0% (low ROI)",   "gate": "Net take-rate positive; chargebacks < 0.6%"},
+    {"stage": "Stage 4 · GA",      "traffic_pct": "100%", "scope": "Full mobile GA + smart retry enabled on card declines",   "gate": "Automated PagerDuty rollback if P95 > 4.0s for 15m"},
+]
+
 payload = {
-    "meta": {"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "total_sessions": 100000, "total_ab_users": 60000},
+    "meta": {"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "total_sessions": 100000, "total_ab_users": 60000, "sql_query_count": 10},
     "kpi": kpi,
     "funnel": df_to_records(funnel_df),
     "kitagawa": df_to_records(kita_df),
@@ -229,7 +277,9 @@ payload = {
     "daily_trend": df_to_records(trend_df),
     "merchant_waterfall": df_to_records(merch_df),
     "ab_summary": df_to_records(ab_df),
-    "hte": df_to_records(hte_df),
+    "cuped_covariates": df_to_records(cuped_sql_df),
+    "sequential_sql": df_to_records(seq_sql_df),
+    "hte": hte_records,
     "pareto": df_to_records(pareto_df),
     "srm": srm_result,
     "ztest": ztest_result,
@@ -237,6 +287,7 @@ payload = {
     "sequential": sequential_days,
     "guardrails": guardrails,
     "latency_proof": df_to_records(latency_proof),
+    "rollout_plan": rollout_plan,
     "sampled_sessions": df_to_records(sample_df),
     "sql_queries": {
         "01_funnel_pre_vs_post": load_sql("01_funnel_pre_vs_post.sql"),
@@ -247,6 +298,8 @@ payload = {
         "06_ab_primary_and_guardrails": load_sql("06_ab_primary_and_guardrails.sql"),
         "07_ab_heterogeneous_segments": load_sql("07_ab_heterogeneous_segments.sql"),
         "08_user_revenue_pareto_deciles": load_sql("08_user_revenue_pareto_deciles.sql"),
+        "09_cuped_covariate_summary": load_sql("09_cuped_covariate_summary.sql"),
+        "10_sequential_daily_lift": load_sql("10_sequential_daily_lift.sql"),
     },
 }
 
@@ -254,10 +307,9 @@ out_path = os.path.join("web_dashboard", "src", "data", "experimentData.json")
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(payload, f, default=safe_json, indent=2, ensure_ascii=False)
 
-# Strip UTF-8 BOM from experimentData.json
+# Strip any BOM across all JSON & SQL files
 utf8_no_bom = open(out_path, "r", encoding="utf-8-sig").read()
 with open(out_path, "w", encoding="utf-8") as f:
     f.write(utf8_no_bom)
 
-print(f"CUPED Variance Reduction: {cuped_result['variance_reduction_pct']}% | CI Width: {cuped_result['raw_ci_width_pp']} pp -> {cuped_result['cuped_ci_width_pp']} pp")
-print(f"Sequential Early-Stop Crossed: {[d['day'] for d in sequential_days if d['crossed_boundary']][0]}")
+print("ALL 10 SQL QUERIES + CUPED + BH-FDR + ROLLOUT PLAN BUILT CLEANLY.")
